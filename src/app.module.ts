@@ -8,6 +8,7 @@ import { TwilioGateway } from './twilio.gateway';
 import { ClientsModule, Transport } from '@nestjs/microservices';
 import { VoiceAgentEventsController } from './voice-agent-events.controller';
 import { VoiceAgentCrmBackTranscriptService } from './voice-agent-crm-back-transcript.service';
+import { LeadVoiceCustomersClientService } from './lead-voice/lead-voice-customers-client.service';
 
 @Module({
   imports: [
@@ -22,12 +23,37 @@ import { VoiceAgentCrmBackTranscriptService } from './voice-agent-crm-back-trans
         useFactory: (configService: ConfigService) => {
           const rabbitMqUser = configService.get<string>('RABBIT_MQ_USER', 'guest');
           const rabbitMqPass = configService.get<string>('RABBIT_MQ_PASS', 'guest');
-          const rabbitMqUrl = `amqp://${rabbitMqUser}:${rabbitMqPass}@localhost:5672`;
+          const rabbitMqHost = configService.get<string>('RABBIT_MQ_HOST', 'localhost');
+          const rabbitMqPort = configService.get<string>('RABBIT_MQ_PORT', '5672');
+          const rabbitMqUrl = `amqp://${rabbitMqUser}:${rabbitMqPass}@${rabbitMqHost}:${rabbitMqPort}`;
           return {
             transport: Transport.RMQ,
             options: {
               urls: [rabbitMqUrl],
-              queue: 'crm_back_queue', // where MS2 is listening
+              queue: 'crm_back_queue',
+              queueOptions: { durable: true },
+            },
+          };
+        },
+        inject: [ConfigService],
+      },
+      {
+        name: 'CUSTOMERS_MS_QUEUE',
+        imports: [ConfigModule],
+        useFactory: (configService: ConfigService) => {
+          const rabbitMqUser = configService.get<string>('RABBIT_MQ_USER', 'guest');
+          const rabbitMqPass = configService.get<string>('RABBIT_MQ_PASS', 'guest');
+          const rabbitMqHost = configService.get<string>('RABBIT_MQ_HOST', 'localhost');
+          const rabbitMqPort = configService.get<string>('RABBIT_MQ_PORT', '5672');
+          const rabbitMqUrl = `amqp://${rabbitMqUser}:${rabbitMqPass}@${rabbitMqHost}:${rabbitMqPort}`;
+          const queue =
+            configService.get<string>('RABBIT_QUEUE_CUSTOMERS_MS') ||
+            'crm.customers.whatsapp_integration';
+          return {
+            transport: Transport.RMQ,
+            options: {
+              urls: [rabbitMqUrl],
+              queue,
               queueOptions: { durable: true },
             },
           };
@@ -43,6 +69,7 @@ import { VoiceAgentCrmBackTranscriptService } from './voice-agent-crm-back-trans
     CallService,
     RecruitingCallContextStore,
     VoiceAgentCrmBackTranscriptService,
+    LeadVoiceCustomersClientService,
   ],
 })
 export class AppModule {}

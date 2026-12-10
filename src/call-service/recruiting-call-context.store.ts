@@ -3,12 +3,14 @@ import { Injectable } from '@nestjs/common';
 export type RecruitingCallContext = {
   readonly voiceAgentPrompt: string;
   readonly recruiting: boolean;
+  readonly leadVoice: boolean;
   readonly candidateId: string;
   readonly flowId: string;
 };
 
 /**
- * Short-lived store for recruiting call prompts (Twilio URL cannot carry large prompts).
+ * Short-lived store for dynamic call prompts (Twilio URL cannot carry large prompts).
+ * Used by recruiting and lead-voice flows.
  */
 @Injectable()
 export class RecruitingCallContextStore {

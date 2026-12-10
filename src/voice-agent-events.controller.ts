@@ -65,6 +65,9 @@ export class VoiceAgentEventsController {
         ...(payload.recruiting === true || flowId.startsWith('job-campaign:')
           ? { recruiting: true }
           : {}),
+        ...(payload.leadVoice === true || flowId.startsWith('lead-voice:')
+          ? { leadVoice: true }
+          : {}),
         ...(typeof payload.voiceAgentPrompt === 'string'
           ? { voiceAgentPrompt: payload.voiceAgentPrompt }
           : {}),

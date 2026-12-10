@@ -1,6 +1,10 @@
 import type { IncomingMessage } from 'http';
 import { ConfigService } from '@nestjs/config';
-import { OnGatewayConnection, OnGatewayInit, WebSocketGateway } from '@nestjs/websockets';
+import {
+  OnGatewayConnection,
+  OnGatewayInit,
+  WebSocketGateway,
+} from '@nestjs/websockets';
 import { Injectable, Inject } from '@nestjs/common';
 import { WebSocket } from 'ws';
 import * as fs from 'fs';
@@ -16,6 +20,7 @@ import {
 } from './config/function-map';
 import { VoiceAgentCrmBackTranscriptService } from './voice-agent-crm-back-transcript.service';
 import { RecruitingCallContextStore } from './call-service/recruiting-call-context.store';
+import { LeadVoiceCustomersClientService } from './lead-voice/lead-voice-customers-client.service';
 
 type CrmBackEventSourceType = 'ws_ms_events' | 'voice_agent_ms_events';
 
@@ -47,7 +52,7 @@ const DEFAULT_VOICEMAIL_DETECTION_CONFIG: VoicemailDetectionConfig = {
     'después del tono',
     'grabe su mensaje',
     'casilla de voz',
-    "este es el servicio de contestador"
+    'este es el servicio de contestador',
   ],
 };
 
@@ -71,6 +76,21 @@ const RECRUITING_TOOL_INSTRUCTIONS = `## Instrucciones obligatorias de herramien
 - Si el candidato dice que no está interesado, llama a declineRecruiting y despídete brevemente.
 - Llama cada herramienta como máximo una vez y nunca menciones las herramientas al candidato.`;
 
+/** Appended to every lead-voice prompt so the agent always uses booking tools. */
+const LEAD_VOICE_TOOL_INSTRUCTIONS = `## Instrucciones obligatorias de herramientas
+- Si el lead saluda o pregunta cómo estás, responde con calidez primero y luego continúa.
+- Una pregunta por turno; espera la respuesta antes de continuar.
+- Orden: setBuyerMotivation (build|invest) → setPaymentMethod (financed|cash) → si financed, di que manejan excelentes precios y no cobran intereses → explica la llamada con un agente de ventas → pregunta franja (en la mañana / en la tarde / en la noche) → día (hoy o mañana solo si esa franja aún está abierta hoy; si ya cerró, solo mañana) → anuncia la franja horaria fija y pregunta a qué hora quiere la llamada → listAdvisorSlots (period + dayPreference + preferredTime) en silencio → di el mensaje de confirmación → bookAdvisorSlot con el ISO exacto → di el mensaje de éxito (incluye el nombre del asesor) y despídete.
+- Ventanas fijas (Bogotá): mañana 9 a 12; tarde 2 a 5 de la tarde; noche 6 a 8 de la noche. Di esa ventana al pedir la hora (ej. "Entre la franja horaria de 9 a 12, ¿a qué hora te gustaría recibir la llamada?").
+- Si la franja ya pasó hoy (ej. son las 6 de la tarde y eligió en la mañana), NO preguntes hoy; agenda mañana con dayPreference=tomorrow.
+- Confirmación obligatoria (copia el mensaje de listAdvisorSlots): "Para confirmar tu respuesta, ¿quieres que te llame el asesor {hoy|mañana} a las {hora} de la mañana/tarde/noche?"
+- Tras bookAdvisorSlot exitoso: di exactamente el mensaje de la herramienta (nombra al asesor que llamará, ej. "Te llamará el asesor Juan Pérez"); no inventes el nombre.
+- "Mañana en la mañana" = period morning + dayPreference tomorrow. Nunca uses "mañana" solo para la franja.
+- No llames listAdvisorSlots hasta saber franja, día y la hora preferida. Nunca menciones cupos, listas ni "horarios disponibles". No leas viñetas. Nunca digas "a. m." ni "p. m.".
+- Si listAdvisorSlots trae una alternativa cercana, ofrece solo esa con la misma frase de confirmación.
+- Si la transcripción es confusa, pide que repita. declineInterest SOLO con rechazo explícito.
+- Nunca menciones las herramientas al lead.`;
+
 /** `answeredBy` value when voicemail is inferred from live STT (not Twilio AMD). */
 const VOICEMAIL_ANSWERED_BY_FROM_CONVERSATION = 'conversation_voicemail';
 
@@ -86,6 +106,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
     @Inject('CRM_BACK_QUEUE') private readonly crmBackQueueClient: ClientProxy,
     private readonly crmBackTranscriptService: VoiceAgentCrmBackTranscriptService,
     private readonly recruitingCallContextStore: RecruitingCallContextStore,
+    private readonly leadVoiceCustomersClient: LeadVoiceCustomersClientService,
   ) {
     const deepgramApiKey = this.configService.get<string>('DEEPGRAM_API_KEY');
     if (!deepgramApiKey) {
@@ -121,7 +142,10 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
     });
   }
 
-  private onTwilioConnectionNew(ws: WebSocket, request?: IncomingMessage): void {
+  private onTwilioConnectionNew(
+    ws: WebSocket,
+    request?: IncomingMessage,
+  ): void {
     const remote = request?.socket?.remoteAddress ?? 'unknown';
     const url = request?.url ?? '';
     console.log('🔌 New Twilio WebSocket connection', {
@@ -136,9 +160,13 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
       flowId: string;
       candidateId: string;
       contactNameFromCall?: string;
+      leadVoice?: boolean;
     }>,
   ): Promise<void> {
-    if (input.flowId.trim().length === 0 || input.candidateId.trim().length === 0) {
+    if (
+      input.flowId.trim().length === 0 ||
+      input.candidateId.trim().length === 0
+    ) {
       console.warn(
         'TwilioGateway: skipping call.completed_successfully emit due to missing flowId or candidateId',
         input,
@@ -157,14 +185,21 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         action: 'call.completed_successfully',
         flowId: input.flowId,
         candidateId: input.candidateId,
-        ...(input.flowId.startsWith('job-campaign:') ? { recruiting: true } : {}),
+        ...(input.flowId.startsWith('job-campaign:')
+          ? { recruiting: true }
+          : {}),
+        ...(input.leadVoice === true || input.flowId.startsWith('lead-voice:')
+          ? { leadVoice: true }
+          : {}),
         ...(trimmedContactName != null && trimmedContactName.length > 0
           ? { contactNameFromCall: trimmedContactName }
           : {}),
       },
     };
 
-    await lastValueFrom(this.crmBackQueueClient.emit('voice_agent_ms_event', event));
+    await lastValueFrom(
+      this.crmBackQueueClient.emit('voice_agent_ms_event', event),
+    );
   }
 
   /**
@@ -178,7 +213,10 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
       contactNameFromCall?: string;
     }>,
   ): Promise<void> {
-    if (input.flowId.trim().length === 0 || input.candidateId.trim().length === 0) {
+    if (
+      input.flowId.trim().length === 0 ||
+      input.candidateId.trim().length === 0
+    ) {
       console.warn(
         'TwilioGateway: skipping call.schedule_appointment_completed emit due to missing flowId or candidateId',
         input,
@@ -201,7 +239,9 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
       'Emitting call.schedule_appointment_completed (confirmar_capacitacion) to CRM Back:',
       JSON.stringify(event.payload, null, 2),
     );
-    await lastValueFrom(this.crmBackQueueClient.emit('voice_agent_ms_event', event));
+    await lastValueFrom(
+      this.crmBackQueueClient.emit('voice_agent_ms_event', event),
+    );
   }
 
   /**
@@ -215,7 +255,10 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
       customerIdFromStream?: string;
     }>,
   ): Promise<void> {
-    if (input.flowId.trim().length === 0 || input.candidateId.trim().length === 0) {
+    if (
+      input.flowId.trim().length === 0 ||
+      input.candidateId.trim().length === 0
+    ) {
       console.warn(
         'TwilioGateway: skipping call.user_declined_onboarding emit due to missing flowId or candidateId',
         input,
@@ -229,7 +272,10 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         action: 'call.user_declined_onboarding',
         flowId: input.flowId,
         candidateId: input.candidateId,
-        ...(input.flowId.startsWith('job-campaign:') ? { recruiting: true } : {}),
+        ...(input.flowId.startsWith('lead-voice:') ? { leadVoice: true } : {}),
+        ...(input.flowId.startsWith('job-campaign:')
+          ? { recruiting: true }
+          : {}),
         ...(customerIdTrim != null && customerIdTrim.length > 0
           ? { customer_id: customerIdTrim }
           : {}),
@@ -239,7 +285,9 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
       'Emitting call.user_declined_onboarding to CRM Back:',
       JSON.stringify(event.payload, null, 2),
     );
-    await lastValueFrom(this.crmBackQueueClient.emit('voice_agent_ms_event', event));
+    await lastValueFrom(
+      this.crmBackQueueClient.emit('voice_agent_ms_event', event),
+    );
   }
 
   private isMongoObjectIdHex24(value: string | undefined): boolean {
@@ -251,7 +299,9 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
    * Frees the Twilio caller-ID pool row when the media stream ends (hangup, error, timeout).
    * Idempotent with `call.completed_successfully` (monolith release is per flowId).
    */
-  private async emitVoiceConnectionClosedToCrm(flowId: string | undefined): Promise<void> {
+  private async emitVoiceConnectionClosedToCrm(
+    flowId: string | undefined,
+  ): Promise<void> {
     if (flowId == null || flowId.length === 0) return;
     try {
       await lastValueFrom(
@@ -265,7 +315,10 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      console.error('TwilioGateway: emitVoiceConnectionClosedToCrm failed', message);
+      console.error(
+        'TwilioGateway: emitVoiceConnectionClosedToCrm failed',
+        message,
+      );
     }
   }
 
@@ -273,11 +326,13 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
    * Same payload shape as `AppController.handleAmdStatus` → `call.voicemail_detected`.
    * Used when STT text matches buzón / contestador patterns instead of Twilio AMD.
    */
-  private async emitVoicemailDetectedFromConversationToCrm(input: Readonly<{
-    flowId?: string;
-    candidateId?: string;
-    callSid?: string;
-  }>): Promise<void> {
+  private async emitVoicemailDetectedFromConversationToCrm(
+    input: Readonly<{
+      flowId?: string;
+      candidateId?: string;
+      callSid?: string;
+    }>,
+  ): Promise<void> {
     const flowId = input.flowId?.trim() ?? '';
     const candidateId = input.candidateId?.trim() ?? '';
     if (flowId.length === 0 && candidateId.length === 0) {
@@ -303,22 +358,26 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         'Emitting call.voicemail_detected (conversation/STT):',
         JSON.stringify(event.payload, null, 2),
       );
-      await lastValueFrom(this.crmBackQueueClient.emit('voice_agent_ms_event', event));
+      await lastValueFrom(
+        this.crmBackQueueClient.emit('voice_agent_ms_event', event),
+      );
     } catch (error) {
-      console.error('TwilioGateway: emitVoicemailDetectedFromConversationToCrm failed', error);
+      console.error(
+        'TwilioGateway: emitVoicemailDetectedFromConversationToCrm failed',
+        error,
+      );
     }
   }
 
   private normalizeForVoicemailMatch(text: string): string {
-    return text
-      .trim()
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/\p{M}/gu, '');
+    return text.trim().toLowerCase().normalize('NFD').replace(/\p{M}/gu, '');
   }
 
   private formatTranscriptFromSegments(
-    segments: ReadonlyArray<{ readonly role: string; readonly content: string }>,
+    segments: ReadonlyArray<{
+      readonly role: string;
+      readonly content: string;
+    }>,
   ): string {
     return segments.map((s) => `${s.role}: ${s.content}`).join('\n\n');
   }
@@ -380,7 +439,11 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
     const config = this.voicemailDetectionConfig;
     if (!config.enabled || config.patterns.length === 0) return false;
     const normalizedRole = role.trim().toLowerCase();
-    if (config.detectInRoles.size > 0 && !config.detectInRoles.has(normalizedRole)) return false;
+    if (
+      config.detectInRoles.size > 0 &&
+      !config.detectInRoles.has(normalizedRole)
+    )
+      return false;
     const normalizedContent = this.normalizeForVoicemailMatch(content);
     if (normalizedContent.length === 0) return false;
     return config.patterns.some((pattern) =>
@@ -404,6 +467,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         customer_id?: string;
         callSid?: string;
         recruiting?: boolean;
+        leadVoice?: boolean;
         voiceAgentPrompt?: string;
         lastAssistantText?: string;
         pendingCallCompleted?: Readonly<{
@@ -413,6 +477,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         }> | null;
         shouldHangupAfterAgentAudioDone?: boolean;
         isHangingUp?: boolean;
+        hangupSkipGoodbyeCheck?: boolean;
         transcriptSegments: Array<{ role: string; content: string }>;
         transcriptSentToCrm: boolean;
         voicemailDetected: boolean;
@@ -445,29 +510,54 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
             candidateId: callContext.customer_id ?? input.candidateId,
             contactNameFromCall: callContext.customer_name,
           };
-          // Recruiting: open WhatsApp as soon as interest is confirmed (do not wait for hangup).
+          // Recruiting / lead-voice: complete as soon as the tool succeeds (do not wait for hangup).
           if (
             callContext.recruiting === true ||
-            completed.flowId.startsWith('job-campaign:')
+            callContext.leadVoice === true ||
+            completed.flowId.startsWith('job-campaign:') ||
+            completed.flowId.startsWith('lead-voice:')
           ) {
-            await this.emitCallCompletedSuccessfullyToCrm(completed);
+            await this.emitCallCompletedSuccessfullyToCrm({
+              ...completed,
+              ...(callContext.leadVoice === true ||
+              completed.flowId.startsWith('lead-voice:')
+                ? { leadVoice: true }
+                : {}),
+            });
             callContext.pendingCallCompleted = null;
+            callContext.shouldHangupAfterAgentAudioDone = true;
+            callContext.hangupSkipGoodbyeCheck = true;
             return;
           }
           callContext.pendingCallCompleted = completed;
         },
-        emitUserDeclinedDuringCall: async (input: Readonly<{ flowId: string; candidateId: string }>) => {
+        emitUserDeclinedDuringCall: async (
+          input: Readonly<{ flowId: string; candidateId: string }>,
+        ) => {
           await this.emitUserDeclinedDuringCallToCrm({
             flowId: input.flowId,
             candidateId: callContext.customer_id ?? input.candidateId,
             customerIdFromStream: callContext.customer_id,
           });
+          callContext.shouldHangupAfterAgentAudioDone = true;
+          callContext.hangupSkipGoodbyeCheck = true;
         },
         getScheduleContext: () => ({
           flowId: callContext.flowId,
           candidateId: callContext.customer_id,
         }),
         isRecruiting: () => callContext.recruiting === true,
+        isLeadVoice: () => callContext.leadVoice === true,
+        bookAdvisorSlot: async (input) =>
+          this.leadVoiceCustomersClient.executeBookAdvisorSlot(input),
+        declineInterest: async (input) =>
+          this.leadVoiceCustomersClient.executeDeclineInterest(input),
+        setBuyerMotivation: async (input) =>
+          this.leadVoiceCustomersClient.executeSetBuyerMotivation(input),
+        setPaymentMethod: async (input) =>
+          this.leadVoiceCustomersClient.executeSetPaymentMethod(input),
+        listAdvisorSlots: async (input) =>
+          this.leadVoiceCustomersClient.executeListAdvisorSlots(input),
       });
 
       // Native ws connection to Deepgram (no SDK).
@@ -485,18 +575,144 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         void (async () => {
           await streamMetadataPromise;
           // Clone config per-call to avoid leaking previous caller context.
-          const connectionAgentConfig = JSON.parse(JSON.stringify(this.agentConfigTemplate));
+          const connectionAgentConfig = JSON.parse(
+            JSON.stringify(this.agentConfigTemplate),
+          );
           const agent = (connectionAgentConfig['agent'] as any) ?? {};
           if (agent.listen?.provider) {
             agent.listen.provider.eot_threshold = 0.5;
             agent.listen.provider.eager_eot_threshold = 0.3;
           }
-          const greetingTemplate = String(agent.greeting ?? '');
-          agent.greeting = greetingTemplate.replace(
-            'CUSTOMER_NAME',
-            callContext.customer_name ?? '',
-          );
+          const customerName = callContext.customer_name?.trim() || '';
+          if (callContext.leadVoice === true) {
+            if (agent.speak?.provider != null) {
+              agent.speak.provider.speed = 1.0;
+            }
+            if (agent.think == null) agent.think = {};
+            agent.think.provider = {
+              type: 'open_ai',
+              model: 'gpt-4o-mini',
+              temperature: 0.5,
+            };
+            agent.greeting =
+              customerName.length > 0
+                ? `¡Hola, ${customerName}! Habla Verónica, asistente comercial de La Ceiba.`
+                : '¡Hola! Habla Verónica, asistente comercial de La Ceiba.';
+          } else {
+            const greetingTemplate = String(agent.greeting ?? '');
+            agent.greeting = greetingTemplate.replace(
+              'CUSTOMER_NAME',
+              customerName,
+            );
+          }
           if (
+            callContext.leadVoice === true &&
+            callContext.voiceAgentPrompt != null &&
+            callContext.voiceAgentPrompt.trim().length > 0
+          ) {
+            if (agent.think == null) agent.think = {};
+            agent.think.prompt = `${callContext.voiceAgentPrompt.trim()}\n\n${LEAD_VOICE_TOOL_INSTRUCTIONS}`;
+            agent.think.functions = [
+              {
+                name: 'getContactName',
+                description:
+                  'Obtiene el nombre del contacto para personalizar el saludo.',
+                parameters: { type: 'object', properties: {}, required: [] },
+              },
+              {
+                name: 'setBuyerMotivation',
+                description:
+                  'Guarda si el lead mira el lote para construir (build) o como inversión (invest). Llamar solo si la respuesta es clara; si no entiendes, pide que repita.',
+                parameters: {
+                  type: 'object',
+                  properties: {
+                    motivation: {
+                      type: 'string',
+                      enum: ['build', 'invest'],
+                      description: 'build = construir; invest = inversión',
+                    },
+                  },
+                  required: ['motivation'],
+                },
+              },
+              {
+                name: 'setPaymentMethod',
+                description:
+                  'Guarda si el lead prefiere pagar Financiado (financed) o De contado (cash). Si financed, di que manejan excelentes precios y no cobran intereses. No inventes cuotas ni montos.',
+                parameters: {
+                  type: 'object',
+                  properties: {
+                    paymentMethod: {
+                      type: 'string',
+                      enum: ['financed', 'cash'],
+                      description: 'financed = Financiado; cash = De contado',
+                    },
+                  },
+                  required: ['paymentMethod'],
+                },
+              },
+              {
+                name: 'listAdvisorSlots',
+                description:
+                  'Busca el horario libre más cercano a la hora que dijo el lead, tras franja y día. "Mañana en la mañana" = morning + tomorrow. Devuelve como máximo 1–2 opciones; confirma solo UNA en palabras.',
+                parameters: {
+                  type: 'object',
+                  properties: {
+                    period: {
+                      type: 'string',
+                      enum: ['morning', 'afternoon', 'night'],
+                      description:
+                        'morning=en la mañana; afternoon=en la tarde; night=en la noche. No uses "mañana" solo para esta franja.',
+                    },
+                    dayPreference: {
+                      type: 'string',
+                      enum: ['today', 'tomorrow', 'another_day'],
+                      description:
+                        'today=hoy; tomorrow=mañana (día siguiente); another_day=otro día',
+                    },
+                    preferredTime: {
+                      type: 'string',
+                      description:
+                        'Hora preferida del lead: HH:mm, "14:00", "2", "2:30", "las dos", etc.',
+                    },
+                    requestedDate: {
+                      type: 'string',
+                      description:
+                        'Fecha YYYY-MM-DD cuando el lead menciona un día concreto; omitir si dijo hoy o mañana.',
+                    },
+                  },
+                  required: ['period', 'dayPreference', 'preferredTime'],
+                },
+              },
+              {
+                name: 'bookAdvisorSlot',
+                description:
+                  'Agenda la llamada de 15 minutos con un asesor humano usando el ISO exacto de listAdvisorSlots. Si success, di exactamente el mensaje (incluye el nombre del asesor que llamará) y despídete; no inventes el nombre.',
+                parameters: {
+                  type: 'object',
+                  properties: {
+                    scheduledAt: {
+                      type: 'string',
+                      description: 'ISO 8601 del horario elegido',
+                    },
+                  },
+                  required: ['scheduledAt'],
+                },
+              },
+              {
+                name: 'declineInterest',
+                description:
+                  'SOLO si el lead rechaza de forma explícita (no me interesa / no quiero). Nunca por transcripción confusa o ambigua.',
+                parameters: {
+                  type: 'object',
+                  properties: {
+                    reason: { type: 'string' },
+                  },
+                  required: [],
+                },
+              },
+            ];
+          } else if (
             callContext.recruiting === true &&
             callContext.voiceAgentPrompt != null &&
             callContext.voiceAgentPrompt.trim().length > 0
@@ -506,7 +722,8 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
             agent.think.functions = [
               {
                 name: 'getContactName',
-                description: 'Obtiene el nombre del contacto para personalizar el saludo.',
+                description:
+                  'Obtiene el nombre del contacto para personalizar el saludo.',
                 parameters: { type: 'object', properties: {}, required: [] },
               },
               {
@@ -523,7 +740,8 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
               },
               {
                 name: 'declineRecruiting',
-                description: 'Marca al candidato como no interesado y finaliza la llamada.',
+                description:
+                  'Marca al candidato como no interesado y finaliza la llamada.',
                 parameters: {
                   type: 'object',
                   properties: {
@@ -579,7 +797,9 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
           // still complete the CRM event and close the Twilio media stream.
           await this.emitCallTranscriptIfNeeded(callContext);
           if (!callContext.isHangingUp && callContext.pendingCallCompleted) {
-            await this.emitCallCompletedSuccessfullyToCrm(callContext.pendingCallCompleted);
+            await this.emitCallCompletedSuccessfullyToCrm(
+              callContext.pendingCallCompleted,
+            );
             callContext.pendingCallCompleted = null;
           }
 
@@ -588,7 +808,10 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
               ws.close();
             }
           } catch (error) {
-            console.error('❌ Error closing Twilio WS after Deepgram close:', error);
+            console.error(
+              '❌ Error closing Twilio WS after Deepgram close:',
+              error,
+            );
           }
         })();
       });
@@ -614,29 +837,55 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
             if (start?.callSid != null) {
               callContext.callSid = String(start.callSid).trim();
             }
-            const params = (start?.customParameters ?? {}) as Record<string, string | undefined>;
-            const name = pickTwilioStreamStringParam(params, ['customer_name', 'customerName']);
+            const params = (start?.customParameters ?? {}) as Record<
+              string,
+              string | undefined
+            >;
+            const name = pickTwilioStreamStringParam(params, [
+              'customer_name',
+              'customerName',
+            ]);
             if (name != null) {
               callContext.customer_name = name;
             }
-            const flow = pickTwilioStreamStringParam(params, ['flowId', 'flow_id', 'FlowId']);
+            const flow = pickTwilioStreamStringParam(params, [
+              'flowId',
+              'flow_id',
+              'FlowId',
+            ]);
             if (flow != null) {
               callContext.flowId = flow;
             }
             const recruitingParam = pickTwilioStreamStringParam(params, [
               'recruiting',
             ]);
+            const leadVoiceParam = pickTwilioStreamStringParam(params, [
+              'leadVoice',
+              'lead_voice',
+            ]);
+            const flowIdForStore = flow ?? callContext.flowId ?? '';
             if (
               recruitingParam === 'true' ||
               (flow != null && flow.startsWith('job-campaign:'))
             ) {
               callContext.recruiting = true;
-              const stored = this.recruitingCallContextStore.peek(
-                flow ?? callContext.flowId ?? '',
-              );
+              const stored =
+                this.recruitingCallContextStore.peek(flowIdForStore);
               if (stored != null) {
                 callContext.voiceAgentPrompt = stored.voiceAgentPrompt;
                 callContext.recruiting = true;
+              }
+            }
+            if (
+              leadVoiceParam === 'true' ||
+              (flow != null && flow.startsWith('lead-voice:'))
+            ) {
+              callContext.leadVoice = true;
+              const stored =
+                this.recruitingCallContextStore.peek(flowIdForStore);
+              if (stored != null) {
+                callContext.voiceAgentPrompt = stored.voiceAgentPrompt;
+                callContext.leadVoice = stored.leadVoice === true || true;
               }
             }
             const user = pickTwilioStreamStringParam(params, [
@@ -692,7 +941,10 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
       customer_id?: string;
       callSid?: string;
       lastAssistantText?: string;
-      pendingCallCompleted?: Readonly<{ flowId: string; candidateId: string }> | null;
+      pendingCallCompleted?: Readonly<{
+        flowId: string;
+        candidateId: string;
+      }> | null;
       shouldHangupAfterAgentAudioDone?: boolean;
       /** Recruiting: hang up after farewell TTS without classic "adiós" heuristics. */
       hangupSkipGoodbyeCheck?: boolean;
@@ -710,20 +962,30 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
       const role = typeof message.role === 'string' ? message.role : 'unknown';
       const rawContent = message.content;
       const content =
-        typeof rawContent === 'string' ? rawContent.trim() : String(rawContent ?? '').trim();
+        typeof rawContent === 'string'
+          ? rawContent.trim()
+          : String(rawContent ?? '').trim();
       if (content.length > 0) {
         callContext.transcriptSegments.push({ role, content });
-        if (!callContext.voicemailDetected && this.isVoicemailTextDetected(role, content)) {
+        if (
+          !callContext.voicemailDetected &&
+          this.isVoicemailTextDetected(role, content)
+        ) {
           callContext.voicemailDetected = true;
           callContext.isHangingUp = true;
-          console.log('📴 Voicemail detected from conversation text. Closing call to save credits.');
+          console.log(
+            '📴 Voicemail detected from conversation text. Closing call to save credits.',
+          );
           await this.emitVoicemailDetectedFromConversationToCrm({
             flowId: callContext.flowId,
             candidateId: callContext.customer_id,
             callSid: callContext.callSid,
           });
           await this.emitCallTranscriptIfNeeded(callContext);
-          if (this.voicemailDetectionConfig.closeTwilioWsOnDetected && twilioWs.readyState === WebSocket.OPEN) {
+          if (
+            this.voicemailDetectionConfig.closeTwilioWsOnDetected &&
+            twilioWs.readyState === WebSocket.OPEN
+          ) {
             twilioWs.close();
           }
           if (deepgramConnection.readyState === WebSocket.OPEN) {
@@ -744,7 +1006,10 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
     if (message.type === 'ConversationText' && message.role === 'assistant') {
       const content: string = message.content ?? '';
       callContext.lastAssistantText = content;
-      if (callContext.hangupAwaitingPostToolSpeech === true && content.trim().length > 0) {
+      if (
+        callContext.hangupAwaitingPostToolSpeech === true &&
+        content.trim().length > 0
+      ) {
         callContext.hangupAwaitingPostToolSpeech = false;
       }
     }
@@ -792,7 +1057,10 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
             twilioWs.close();
           }
         } catch (error) {
-          console.error('❌ Error closing Twilio WS after AgentAudioDone:', error);
+          console.error(
+            '❌ Error closing Twilio WS after AgentAudioDone:',
+            error,
+          );
         }
 
         try {
@@ -804,7 +1072,12 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
     }
 
     if (message.type === 'FunctionCallRequest') {
-      await this.handleFunctionCallRequest(message, deepgramConnection, callContext, functionMap);
+      await this.handleFunctionCallRequest(
+        message,
+        deepgramConnection,
+        callContext,
+        functionMap,
+      );
     }
   }
 
@@ -830,7 +1103,11 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         const funcName = functionCall.name;
         const funcId = functionCall.id;
         let arguments_ = JSON.parse(functionCall.arguments || '{}');
-        console.log('[handleFunctionCallRequest]', { funcName, funcId, arguments_ });
+        console.log('[handleFunctionCallRequest]', {
+          funcName,
+          funcId,
+          arguments_,
+        });
         if (funcName === 'scheduleAppointment' || funcName === 'disabledUser') {
           // After the agent executes these tools, end the call once farewell audio finishes.
           callContext.shouldHangupAfterAgentAudioDone = true;
@@ -846,7 +1123,10 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         }
 
         if (funcName === 'getContactName') {
-          arguments_ = { ...arguments_, customer_name: callContext.customer_name ?? '' };
+          arguments_ = {
+            ...arguments_,
+            customer_name: callContext.customer_name ?? '',
+          };
         }
 
         let result: any;
@@ -869,18 +1149,25 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
               ? rawUserId.trim()
               : undefined;
           const customerIdFromStream =
-            typeof callContext.customer_id === 'string' ? callContext.customer_id.trim() : '';
+            typeof callContext.customer_id === 'string'
+              ? callContext.customer_id.trim()
+              : '';
           const rawCandidateFromTool =
-            typeof scheduleArgs.candidateId === 'string' && scheduleArgs.candidateId.trim().length > 0
+            typeof scheduleArgs.candidateId === 'string' &&
+            scheduleArgs.candidateId.trim().length > 0
               ? scheduleArgs.candidateId.trim()
               : undefined;
-          const resolvedScheduleCandidateId = this.isMongoObjectIdHex24(rawCandidateFromTool)
+          const resolvedScheduleCandidateId = this.isMongoObjectIdHex24(
+            rawCandidateFromTool,
+          )
             ? rawCandidateFromTool
             : this.isMongoObjectIdHex24(userIdFromTool)
               ? userIdFromTool
               : this.isMongoObjectIdHex24(customerIdFromStream)
                 ? customerIdFromStream
-                : rawCandidateFromTool ?? userIdFromTool ?? callContext.customer_id;
+                : (rawCandidateFromTool ??
+                  userIdFromTool ??
+                  callContext.customer_id);
           arguments_ = {
             ...scheduleArgs,
             flowId: flowIdFromTool ?? callContext.flowId,
@@ -900,26 +1187,35 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
           const rawFlowIdDisabled = disabledArgs.flowId;
           const rawUserIdDisabled = disabledArgs.userId;
           const flowIdFromToolDisabled =
-            typeof rawFlowIdDisabled === 'string' && rawFlowIdDisabled.trim().length > 0
+            typeof rawFlowIdDisabled === 'string' &&
+            rawFlowIdDisabled.trim().length > 0
               ? rawFlowIdDisabled.trim()
               : undefined;
           const userIdFromToolDisabled =
-            typeof rawUserIdDisabled === 'string' && rawUserIdDisabled.trim().length > 0
+            typeof rawUserIdDisabled === 'string' &&
+            rawUserIdDisabled.trim().length > 0
               ? rawUserIdDisabled.trim()
               : undefined;
           const customerIdFromStreamDisabled =
-            typeof callContext.customer_id === 'string' ? callContext.customer_id.trim() : '';
+            typeof callContext.customer_id === 'string'
+              ? callContext.customer_id.trim()
+              : '';
           const rawCandidateFromToolDisabled =
-            typeof disabledArgs.candidateId === 'string' && disabledArgs.candidateId.trim().length > 0
+            typeof disabledArgs.candidateId === 'string' &&
+            disabledArgs.candidateId.trim().length > 0
               ? disabledArgs.candidateId.trim()
               : undefined;
-          const resolvedDisabledCandidateId = this.isMongoObjectIdHex24(rawCandidateFromToolDisabled)
+          const resolvedDisabledCandidateId = this.isMongoObjectIdHex24(
+            rawCandidateFromToolDisabled,
+          )
             ? rawCandidateFromToolDisabled
             : this.isMongoObjectIdHex24(userIdFromToolDisabled)
               ? userIdFromToolDisabled
               : this.isMongoObjectIdHex24(customerIdFromStreamDisabled)
                 ? customerIdFromStreamDisabled
-                : rawCandidateFromToolDisabled ?? userIdFromToolDisabled ?? callContext.customer_id;
+                : (rawCandidateFromToolDisabled ??
+                  userIdFromToolDisabled ??
+                  callContext.customer_id);
           arguments_ = {
             ...disabledArgs,
             flowId: flowIdFromToolDisabled ?? callContext.flowId,
@@ -949,10 +1245,11 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         type: 'FunctionCallResponse',
         id: 'unknown',
         name: 'unknown',
-        content: JSON.stringify({ error: `Function call failed with: ${error}` }),
+        content: JSON.stringify({
+          error: `Function call failed with: ${error}`,
+        }),
       };
       deepgramConnection.send(JSON.stringify(errorResult));
     }
   }
 }
-

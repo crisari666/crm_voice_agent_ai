@@ -12,6 +12,7 @@ export type CallInitiateParams = {
   is_dev?: boolean;
   voiceAgentPrompt?: string;
   recruiting?: boolean | string;
+  leadVoice?: boolean | string;
   [key: string]: unknown;
 };
 
@@ -54,11 +55,16 @@ export class CallService {
         additionalParams.recruiting === true ||
         additionalParams.recruiting === 'true' ||
         flowId.startsWith('job-campaign:');
-      if (recruitingFlag && flowId.length > 0) {
+      const leadVoiceFlag =
+        additionalParams.leadVoice === true ||
+        additionalParams.leadVoice === 'true' ||
+        flowId.startsWith('lead-voice:');
+      if ((recruitingFlag || leadVoiceFlag) && flowId.length > 0) {
         this.recruitingCallContextStore.put({
           flowId,
           candidateId: userId,
-          recruiting: true,
+          recruiting: recruitingFlag,
+          leadVoice: leadVoiceFlag,
           voiceAgentPrompt,
         });
       }
@@ -66,6 +72,9 @@ export class CallService {
       delete twimlParams.voiceAgentPrompt;
       if (recruitingFlag) {
         twimlParams.recruiting = 'true';
+      }
+      if (leadVoiceFlag) {
+        twimlParams.leadVoice = 'true';
       }
       const statusCallbackUrl = this.buildStatusCallbackUrl({
         baseUrl: this.configService.get<string>('TWILIO_STATUS_CALLBACK_URL'),
