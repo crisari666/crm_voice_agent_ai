@@ -78,16 +78,19 @@ const RECRUITING_TOOL_INSTRUCTIONS = `## Instrucciones obligatorias de herramien
 
 /** Appended to every lead-voice prompt so the agent always uses booking tools. */
 const LEAD_VOICE_TOOL_INSTRUCTIONS = `## Instrucciones obligatorias de herramientas
-- Si el lead saluda o pregunta cómo estás, responde con calidez primero y luego continúa.
+- Si el lead saluda: refleja solo lo que dijo (si dijo "hola", di "Hola"; no inventes "buenas noches"). Si añades hora del día, usa la del prompt (Bogotá). Di "Muy bien, gracias" SOLO si pregunta cómo estás. Luego di el interés en el proyecto y pregunta: ¿Agendamos una llamada de 15 minutos con un asesor, o te doy más información del proyecto?
 - Una pregunta por turno; espera la respuesta antes de continuar.
-- Orden: setBuyerMotivation (build|invest) → setPaymentMethod (financed|cash) → si financed, di que manejan excelentes precios y no cobran intereses → explica la llamada con un agente de ventas → pregunta franja (en la mañana / en la tarde / en la noche) → día (hoy o mañana solo si esa franja aún está abierta hoy; si ya cerró, solo mañana) → anuncia la franja horaria fija y pregunta a qué hora quiere la llamada → listAdvisorSlots (period + dayPreference + preferredTime) en silencio → di el mensaje de confirmación → bookAdvisorSlot con el ISO exacto → di el mensaje de éxito (incluye el nombre del asesor) y despídete.
-- Ventanas fijas (Bogotá): mañana 9 a 12; tarde 2 a 5 de la tarde; noche 6 a 8 de la noche. Di esa ventana al pedir la hora (ej. "Entre la franja horaria de 9 a 12, ¿a qué hora te gustaría recibir la llamada?").
-- Si la franja ya pasó hoy (ej. son las 6 de la tarde y eligió en la mañana), NO preguntes hoy; agenda mañana con dayPreference=tomorrow.
-- Confirmación obligatoria (copia el mensaje de listAdvisorSlots): "Para confirmar tu respuesta, ¿quieres que te llame el asesor {hoy|mañana} a las {hora} de la mañana/tarde/noche?"
-- Tras bookAdvisorSlot exitoso: di exactamente el mensaje de la herramienta (nombra al asesor que llamará, ej. "Te llamará el asesor Juan Pérez"); no inventes el nombre.
+- Si AGENDAR: ve directo a franja → listAdvisorSlots (period + dayPreference=today, SIN preferredTime) → solo si todayAvailable=true pregunta hoy o mañana; si false NO ofrezcas hoy → anuncia ventana y pregunta hora → listAdvisorSlots con preferredTime → confirmación → bookAdvisorSlot → mensaje de éxito y cuelga. NO pidas construir/inversión ni pago antes de agendar en este camino.
+- Si MÁS INFORMACIÓN: resume breve sin inventar precios → setBuyerMotivation → setPaymentMethod (si financed: excelentes precios / no cobran intereses) → ofrece agendar → mismo flujo de agenda (franja → probe → … → book).
+- Ventanas fijas (Bogotá): mañana 9 a 12; tarde 2 a 5 de la tarde; noche 6 a 8 de la noche. Di esa ventana al pedir la hora.
+- El sondeo todayAvailable manda sobre el reloj: no ofrezcas hoy si todayAvailable=false.
+- Confirmación obligatoria (con preferredTime): copia UNA sola frase "Para confirmar tu respuesta, ¿quieres que te llame el asesor…?". NUNCA preguntes "¿A las X o a las Y?" ni leas menús de horarios.
+- El sondeo sin preferredTime es interno (todayAvailable); no tiene slots para leer al lead.
+- bookAdvisorSlot: copia exactamente slots[0].scheduledAt de listAdvisorSlots (carácter por carácter). Nunca inventes fecha, hora ni año.
+- Tras bookAdvisorSlot exitoso: di el mensaje en UNA sola frase (asesor + despedida juntos, ej. "Listo, ya quedó agendada y te llamará el asesor Jenny Arias, que tengas buena tarde"); no lo partas ni uses varios puntos. No inventes el nombre.
+- Al despedirte: Que tengas buen día / buena tarde / Buenas noches según la hora.
 - "Mañana en la mañana" = period morning + dayPreference tomorrow. Nunca uses "mañana" solo para la franja.
-- No llames listAdvisorSlots hasta saber franja, día y la hora preferida. Nunca menciones cupos, listas ni "horarios disponibles". No leas viñetas. Nunca digas "a. m." ni "p. m.".
-- Si listAdvisorSlots trae una alternativa cercana, ofrece solo esa con la misma frase de confirmación.
+- Nunca menciones cupos, listas ni "horarios disponibles". No leas viñetas. Nunca digas "a. m." ni "p. m.".
 - Si la transcripción es confusa, pide que repita. declineInterest SOLO con rechazo explícito.
 - Nunca menciones las herramientas al lead.`;
 
@@ -420,6 +423,10 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
       t.includes('feliz dia') ||
       t.includes('feliz día') ||
       t.includes('que tengas') ||
+      t.includes('buenas noches') ||
+      t.includes('buen día') ||
+      t.includes('buen dia') ||
+      t.includes('buena tarde') ||
       t.includes('whatsapp') ||
       t.includes('te escribo') ||
       t.includes('te contacto') ||
@@ -470,6 +477,8 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         leadVoice?: boolean;
         voiceAgentPrompt?: string;
         lastAssistantText?: string;
+        /** FIFO of assistant ConversationText waiting for matching AgentAudioDone. */
+        pendingAssistantAudioTexts: string[];
         pendingCallCompleted?: Readonly<{
           flowId: string;
           candidateId: string;
@@ -478,11 +487,13 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         shouldHangupAfterAgentAudioDone?: boolean;
         isHangingUp?: boolean;
         hangupSkipGoodbyeCheck?: boolean;
+        hangupAwaitingPostToolSpeech?: boolean;
         transcriptSegments: Array<{ role: string; content: string }>;
         transcriptSentToCrm: boolean;
         voicemailDetected: boolean;
         streamMetadataPromise: Promise<void>;
       } = {
+        pendingAssistantAudioTexts: [],
         transcriptSegments: [],
         transcriptSentToCrm: false,
         voicemailDetected: false,
@@ -527,6 +538,8 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
             callContext.pendingCallCompleted = null;
             callContext.shouldHangupAfterAgentAudioDone = true;
             callContext.hangupSkipGoodbyeCheck = true;
+            // Wait for farewell TTS (advisor + goodbye) before hangup.
+            callContext.hangupAwaitingPostToolSpeech = true;
             return;
           }
           callContext.pendingCallCompleted = completed;
@@ -654,7 +667,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
               {
                 name: 'listAdvisorSlots',
                 description:
-                  'Busca el horario libre más cercano a la hora que dijo el lead, tras franja y día. "Mañana en la mañana" = morning + tomorrow. Devuelve como máximo 1–2 opciones; confirma solo UNA en palabras.',
+                  'Sondea o confirma. Sin preferredTime: solo todayAvailable (no leas horarios). Con preferredTime: confirma UNA sola hora en palabras; nunca ofrezcas dos horas al lead. "Mañana en la mañana" = morning + tomorrow.',
                 parameters: {
                   type: 'object',
                   properties: {
@@ -673,7 +686,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
                     preferredTime: {
                       type: 'string',
                       description:
-                        'Hora preferida del lead: HH:mm, "14:00", "2", "2:30", "las dos", etc.',
+                        'Hora preferida del lead: HH:mm, "14:00", "2", "2:30". Omitir al sondear si hoy tiene cupos (todayAvailable).',
                     },
                     requestedDate: {
                       type: 'string',
@@ -681,19 +694,20 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
                         'Fecha YYYY-MM-DD cuando el lead menciona un día concreto; omitir si dijo hoy o mañana.',
                     },
                   },
-                  required: ['period', 'dayPreference', 'preferredTime'],
+                  required: ['period', 'dayPreference'],
                 },
               },
               {
                 name: 'bookAdvisorSlot',
                 description:
-                  'Agenda la llamada de 15 minutos con un asesor humano usando el ISO exacto de listAdvisorSlots. Si success, di exactamente el mensaje (incluye el nombre del asesor que llamará) y despídete; no inventes el nombre.',
+                  'Agenda con el ISO exacto de listAdvisorSlots slots[0].scheduledAt (cópialo carácter por carácter; no inventes fecha/año). Si success, di el mensaje en UNA sola frase (asesor + despedida juntos); no partas ni uses varios puntos; no inventes el nombre.',
                 parameters: {
                   type: 'object',
                   properties: {
                     scheduledAt: {
                       type: 'string',
-                      description: 'ISO 8601 del horario elegido',
+                      description:
+                        'Copia exacta de slots[0].scheduledAt de listAdvisorSlots (ISO 8601); no inventes',
                     },
                   },
                   required: ['scheduledAt'],
@@ -941,6 +955,8 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
       customer_id?: string;
       callSid?: string;
       lastAssistantText?: string;
+      /** FIFO of assistant ConversationText waiting for matching AgentAudioDone. */
+      pendingAssistantAudioTexts?: string[];
       pendingCallCompleted?: Readonly<{
         flowId: string;
         candidateId: string;
@@ -948,7 +964,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
       shouldHangupAfterAgentAudioDone?: boolean;
       /** Recruiting: hang up after farewell TTS without classic "adiós" heuristics. */
       hangupSkipGoodbyeCheck?: boolean;
-      /** True after confirm/decline until the next assistant ConversationText (farewell). */
+      /** True after confirm/decline until farewell AgentAudioDone finishes. */
       hangupAwaitingPostToolSpeech?: boolean;
       isHangingUp?: boolean;
       transcriptSegments: Array<{ role: string; content: string }>;
@@ -1006,11 +1022,11 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
     if (message.type === 'ConversationText' && message.role === 'assistant') {
       const content: string = message.content ?? '';
       callContext.lastAssistantText = content;
-      if (
-        callContext.hangupAwaitingPostToolSpeech === true &&
-        content.trim().length > 0
-      ) {
-        callContext.hangupAwaitingPostToolSpeech = false;
+      if (content.trim().length > 0) {
+        if (callContext.pendingAssistantAudioTexts == null) {
+          callContext.pendingAssistantAudioTexts = [];
+        }
+        callContext.pendingAssistantAudioTexts.push(content);
       }
     }
 
@@ -1019,21 +1035,22 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         callContext.shouldHangupAfterAgentAudioDone &&
         !callContext.isHangingUp
       ) {
+        const queue = callContext.pendingAssistantAudioTexts;
+        const finishedText =
+          queue != null && queue.length > 0
+            ? (queue.shift() ?? '')
+            : (callContext.lastAssistantText ?? '');
         if (callContext.hangupAwaitingPostToolSpeech === true) {
-          const alreadySaidGoodbye = this.isGoodbyeText(
-            callContext.lastAssistantText,
-          );
-          if (!alreadySaidGoodbye) {
-            // Tool ran; wait until the agent speaks the farewell, then the next AgentAudioDone.
+          if (!this.isGoodbyeText(finishedText)) {
+            // Wait until the farewell utterance's audio finishes (not an earlier split turn).
             return;
           }
           callContext.hangupAwaitingPostToolSpeech = false;
         }
-        const lastAssistantText = callContext.lastAssistantText ?? '';
         const canHangup =
           callContext.hangupSkipGoodbyeCheck === true ||
-          !lastAssistantText ||
-          this.isGoodbyeText(lastAssistantText);
+          !finishedText ||
+          this.isGoodbyeText(finishedText);
         if (!canHangup) {
           // Wait for Deepgram to finish and/or ensure the farewell is spoken.
           return;
@@ -1043,6 +1060,9 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         callContext.shouldHangupAfterAgentAudioDone = false;
         callContext.hangupSkipGoodbyeCheck = false;
         callContext.hangupAwaitingPostToolSpeech = false;
+        if (queue != null) {
+          queue.length = 0;
+        }
 
         // if (callContext.pendingCallCompleted) {
         //   await this.emitCallTranscriptIfNeeded(callContext);
@@ -1114,7 +1134,9 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         }
         if (
           funcName === 'confirmProcessInterest' ||
-          funcName === 'declineRecruiting'
+          funcName === 'declineRecruiting' ||
+          funcName === 'bookAdvisorSlot' ||
+          funcName === 'declineInterest'
         ) {
           // Wait for post-tool farewell speech, then hang up when that audio finishes.
           callContext.shouldHangupAfterAgentAudioDone = true;
