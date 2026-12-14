@@ -8,6 +8,7 @@ import { TwilioGateway } from './twilio.gateway';
 import { ClientsModule, Transport } from '@nestjs/microservices';
 import { VoiceAgentEventsController } from './voice-agent-events.controller';
 import { VoiceAgentCrmBackTranscriptService } from './voice-agent-crm-back-transcript.service';
+import { VoiceAgentBootNotifierService } from './voice-agent-boot-notifier.service';
 import { LeadVoiceCustomersClientService } from './lead-voice/lead-voice-customers-client.service';
 
 @Module({
@@ -70,6 +71,7 @@ import { LeadVoiceCustomersClientService } from './lead-voice/lead-voice-custome
     RecruitingCallContextStore,
     VoiceAgentCrmBackTranscriptService,
     LeadVoiceCustomersClientService,
+    VoiceAgentBootNotifierService,
   ],
 })
 export class AppModule {}
