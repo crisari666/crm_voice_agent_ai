@@ -96,6 +96,8 @@ const LEAD_VOICE_TOOL_INSTRUCTIONS = `## Instrucciones obligatorias de herramien
 
 /** `answeredBy` value when voicemail is inferred from live STT (not Twilio AMD). */
 const VOICEMAIL_ANSWERED_BY_FROM_CONVERSATION = 'conversation_voicemail';
+/** Max wait after the farewell text before forcing hangup if AgentAudioDone never matches. */
+const FAREWELL_HANGUP_FALLBACK_MS = 15_000;
 
 @Injectable()
 @WebSocketGateway({ path: '/twilio' })
@@ -775,7 +777,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         try {
           const messageStr = data.toString();
           const message = JSON.parse(messageStr);
-          console.log('🎤 Received from Deepgram:', message);
+          //console.log('🎤 Received from Deepgram:', message);
 
           if (typeof message === 'object') {
             await this.handleTextMessage(
@@ -1027,19 +1029,38 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
           callContext.pendingAssistantAudioTexts = [];
         }
         callContext.pendingAssistantAudioTexts.push(content);
+        if (
+          callContext.hangupAwaitingPostToolSpeech === true &&
+          this.isGoodbyeText(content)
+        ) {
+          // Safety net: if AgentAudioDone never matches the farewell, still end the call.
+          setTimeout(() => {
+            if (callContext.isHangingUp) return;
+            callContext.isHangingUp = true;
+            console.log('📴 Farewell hangup fallback timer fired.');
+            try {
+              if (twilioWs.readyState === WebSocket.OPEN) twilioWs.close();
+              deepgramConnection.close();
+            } catch {
+              // ignore
+            }
+          }, FAREWELL_HANGUP_FALLBACK_MS);
+        }
       }
     }
 
     if (message.type === 'AgentAudioDone') {
+      // Always consume the FIFO: otherwise texts spoken before the hangup flag was set
+      // pile up and the farewell is never the head of the queue (call never hangs up).
+      const queue = callContext.pendingAssistantAudioTexts;
+      const finishedText =
+        queue != null && queue.length > 0
+          ? (queue.shift() ?? '')
+          : (callContext.lastAssistantText ?? '');
       if (
         callContext.shouldHangupAfterAgentAudioDone &&
         !callContext.isHangingUp
       ) {
-        const queue = callContext.pendingAssistantAudioTexts;
-        const finishedText =
-          queue != null && queue.length > 0
-            ? (queue.shift() ?? '')
-            : (callContext.lastAssistantText ?? '');
         if (callContext.hangupAwaitingPostToolSpeech === true) {
           if (!this.isGoodbyeText(finishedText)) {
             // Wait until the farewell utterance's audio finishes (not an earlier split turn).
@@ -1109,6 +1130,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
       flowId?: string;
       customer_id?: string;
       callSid?: string;
+      pendingAssistantAudioTexts?: string[];
       shouldHangupAfterAgentAudioDone?: boolean;
       hangupSkipGoodbyeCheck?: boolean;
       hangupAwaitingPostToolSpeech?: boolean;
@@ -1139,6 +1161,10 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
           funcName === 'declineInterest'
         ) {
           // Wait for post-tool farewell speech, then hang up when that audio finishes.
+          // Drop texts spoken before the tool call so the farewell is the next one matched.
+          if (callContext.pendingAssistantAudioTexts != null) {
+            callContext.pendingAssistantAudioTexts.length = 0;
+          }
           callContext.shouldHangupAfterAgentAudioDone = true;
           callContext.hangupSkipGoodbyeCheck = true;
           callContext.hangupAwaitingPostToolSpeech = true;
