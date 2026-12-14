@@ -18,6 +18,7 @@ import {
   type DisabledUserParams,
   type ScheduleAppointmentParams,
 } from './config/function-map';
+import { extractLeadVoiceGreeting } from './lead-voice/extract-lead-voice-greeting.util';
 import { VoiceAgentCrmBackTranscriptService } from './voice-agent-crm-back-transcript.service';
 import { RecruitingCallContextStore } from './call-service/recruiting-call-context.store';
 import { LeadVoiceCustomersClientService } from './lead-voice/lead-voice-customers-client.service';
@@ -609,10 +610,14 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
               model: 'gpt-4o-mini',
               temperature: 0.5,
             };
+            const extractedGreeting = extractLeadVoiceGreeting(
+              callContext.voiceAgentPrompt ?? '',
+            );
             agent.greeting =
-              customerName.length > 0
+              extractedGreeting.greeting ??
+              (customerName.length > 0
                 ? `¡Hola, ${customerName}! Habla Verónica, asistente comercial de La Ceiba.`
-                : '¡Hola! Habla Verónica, asistente comercial de La Ceiba.';
+                : '¡Hola! Habla Verónica, asistente comercial de La Ceiba.');
           } else {
             const greetingTemplate = String(agent.greeting ?? '');
             agent.greeting = greetingTemplate.replace(
@@ -626,7 +631,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
             callContext.voiceAgentPrompt.trim().length > 0
           ) {
             if (agent.think == null) agent.think = {};
-            agent.think.prompt = `${callContext.voiceAgentPrompt.trim()}\n\n${LEAD_VOICE_TOOL_INSTRUCTIONS}`;
+            agent.think.prompt = `${extractLeadVoiceGreeting(callContext.voiceAgentPrompt).prompt}\n\n${LEAD_VOICE_TOOL_INSTRUCTIONS}`;
             agent.think.functions = [
               {
                 name: 'getContactName',
