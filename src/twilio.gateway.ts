@@ -92,6 +92,8 @@ const LEAD_VOICE_TOOL_INSTRUCTIONS = `## Instrucciones obligatorias de herramien
 - Al despedirte: Que tengas buen día / buena tarde / Buenas noches según la hora.
 - "Mañana en la mañana" = period morning + dayPreference tomorrow. Nunca uses "mañana" solo para la franja.
 - Nunca menciones cupos, listas ni "horarios disponibles". No leas viñetas. Nunca digas "a. m." ni "p. m.".
+- Si el lead pide la información por WhatsApp, no puede hablar ahora o no logra seguir la llamada: acepta, di que le enviarás la información por WhatsApp y llama a continueOnWhatsapp. Nunca digas que WhatsApp no es posible.
+- Tras continueOnWhatsapp: di el mensaje de la herramienta en UNA sola frase y cuelga.
 - Si la transcripción es confusa, pide que repita. declineInterest SOLO con rechazo explícito.
 - Nunca menciones las herramientas al lead.`;
 
@@ -568,6 +570,8 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
           this.leadVoiceCustomersClient.executeBookAdvisorSlot(input),
         declineInterest: async (input) =>
           this.leadVoiceCustomersClient.executeDeclineInterest(input),
+        continueOnWhatsapp: async (input) =>
+          this.leadVoiceCustomersClient.executeContinueOnWhatsapp(input),
         setBuyerMotivation: async (input) =>
           this.leadVoiceCustomersClient.executeSetBuyerMotivation(input),
         setPaymentMethod: async (input) =>
@@ -731,6 +735,12 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
                   },
                   required: [],
                 },
+              },
+              {
+                name: 'continueOnWhatsapp',
+                description:
+                  'Cuando el lead pide la información por WhatsApp, no puede hablar ahora o no logra seguir la llamada. Si success, di el mensaje en UNA sola frase y cuelga. Nunca digas que WhatsApp no es posible.',
+                parameters: { type: 'object', properties: {}, required: [] },
               },
             ];
           } else if (
@@ -1163,7 +1173,8 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
           funcName === 'confirmProcessInterest' ||
           funcName === 'declineRecruiting' ||
           funcName === 'bookAdvisorSlot' ||
-          funcName === 'declineInterest'
+          funcName === 'declineInterest' ||
+          funcName === 'continueOnWhatsapp'
         ) {
           // Wait for post-tool farewell speech, then hang up when that audio finishes.
           // Drop texts spoken before the tool call so the farewell is the next one matched.

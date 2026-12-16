@@ -49,6 +49,13 @@ export interface DeclineInterestParams {
   userId?: string;
 }
 
+/** Params for continueOnWhatsapp (lead-voice). */
+export interface ContinueOnWhatsappParams {
+  flowId?: string;
+  candidateId?: string;
+  userId?: string;
+}
+
 /** Params for setBuyerMotivation (lead-voice). */
 export interface SetBuyerMotivationParams {
   motivation?: string;
@@ -120,6 +127,13 @@ export type DeclineInterestFn = (
   }>,
 ) => Promise<{ readonly success: boolean; readonly message: string }>;
 
+export type ContinueOnWhatsappFn = (
+  input: Readonly<{
+    sessionId: string;
+    flowId: string;
+  }>,
+) => Promise<{ readonly success: boolean; readonly message: string }>;
+
 export type SetBuyerMotivationFn = (
   input: Readonly<{
     sessionId: string;
@@ -176,6 +190,7 @@ export type CreateFunctionMapDeps = Readonly<{
   isLeadVoice?: () => boolean;
   bookAdvisorSlot?: BookAdvisorSlotFn;
   declineInterest?: DeclineInterestFn;
+  continueOnWhatsapp?: ContinueOnWhatsappFn;
   setBuyerMotivation?: SetBuyerMotivationFn;
   setPaymentMethod?: SetPaymentMethodFn;
   listAdvisorSlots?: ListAdvisorSlotsFn;
@@ -460,6 +475,24 @@ export function createFunctionMap(deps: CreateFunctionMapDeps): FunctionMap {
         await deps.emitUserDeclinedDuringCall({ candidateId, flowId });
       }
       return { success: true, message: 'Lead marcado como no interesado.' };
+    },
+
+    async continueOnWhatsapp(args: ContinueOnWhatsappParams) {
+      console.log('[continueOnWhatsapp] called with params:', args);
+      const ctx = deps.getScheduleContext?.() ?? {};
+      const flowId = coalesceTrimmedId(args?.flowId, ctx.flowId);
+      const sessionId = parseLeadVoiceSessionId(flowId);
+      if (
+        deps.continueOnWhatsapp == null ||
+        sessionId == null ||
+        flowId.length === 0
+      ) {
+        return {
+          success: false,
+          message: 'No se pudo continuar por WhatsApp: faltan datos de la llamada.',
+        };
+      }
+      return deps.continueOnWhatsapp({ sessionId, flowId });
     },
   };
 }

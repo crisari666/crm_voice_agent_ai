@@ -30,6 +30,11 @@ export type SetPaymentMethodResult = {
   readonly paymentMethod?: string;
 };
 
+export type ContinueOnWhatsappResult = {
+  readonly success: boolean;
+  readonly message: string;
+};
+
 const LEAD_VOICE_BOOK_PATTERN = 'customers.lead_voice.book.v1';
 const LEAD_VOICE_DECLINE_PATTERN = 'customers.lead_voice.decline.v1';
 const LEAD_VOICE_LIST_SLOTS_PATTERN = 'customers.lead_voice.list_slots.v1';
@@ -37,6 +42,8 @@ const LEAD_VOICE_SET_MOTIVATION_PATTERN =
   'customers.lead_voice.set_motivation.v1';
 const LEAD_VOICE_SET_PAYMENT_PATTERN =
   'customers.lead_voice.set_payment_method.v1';
+const LEAD_VOICE_CONTINUE_WHATSAPP_PATTERN =
+  'customers.lead_voice.continue_whatsapp.v1';
 const RPC_TIMEOUT_MS = 15_000;
 
 /**
@@ -176,6 +183,34 @@ export class LeadVoiceCustomersClientService {
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       this.logger.error(`setPaymentMethod RPC failed: ${message}`);
+      return { success: false, message };
+    }
+  }
+
+  async executeContinueOnWhatsapp(input: {
+    readonly sessionId: string;
+    readonly flowId: string;
+  }): Promise<ContinueOnWhatsappResult> {
+    try {
+      const body = await firstValueFrom(
+        this.customersMsClient
+          .send<ContinueOnWhatsappResult>(
+            LEAD_VOICE_CONTINUE_WHATSAPP_PATTERN,
+            input,
+          )
+          .pipe(timeout(RPC_TIMEOUT_MS)),
+      );
+      return {
+        success: body?.success === true,
+        message:
+          body?.message ??
+          (body?.success
+            ? 'Perfecto, te envío la información del proyecto por WhatsApp.'
+            : 'No se pudo continuar por WhatsApp ahora.'),
+      };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.error(`continueOnWhatsapp RPC failed: ${message}`);
       return { success: false, message };
     }
   }
