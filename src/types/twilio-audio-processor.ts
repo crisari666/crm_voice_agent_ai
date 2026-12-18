@@ -8,6 +8,10 @@ export interface DeepgramAudioSender {
 
 export interface TwilioAudioProcessorConfig {
   readonly bufferSize: number;
+  /** When true, inbound frames are replaced before they reach Deepgram. */
+  readonly shouldHoldInboundAudio?: () => boolean;
+  /** Builds the replacement frame while inbound audio is held. */
+  readonly createHeldInboundAudio?: (byteLength: number) => Buffer;
 }
 
 export class TwilioAudioProcessor {
@@ -68,10 +72,11 @@ export class TwilioAudioProcessor {
       const audioChunk = this.inBuffer.slice(0, this.config.bufferSize);
       this.inBuffer = this.inBuffer.slice(this.config.bufferSize);
       if (ready) {
+        const outboundChunk = this.resolveOutboundChunk(audioChunk);
         if ('send' in sender && typeof (sender as DeepgramAudioSender).send === 'function') {
-          (sender as DeepgramAudioSender).send(audioChunk);
+          (sender as DeepgramAudioSender).send(outboundChunk);
         } else {
-          (sender as WebSocket).send(audioChunk);
+          (sender as WebSocket).send(outboundChunk);
         }
       }
     }
@@ -79,5 +84,15 @@ export class TwilioAudioProcessor {
 
   public getStreamSid(): string | null {
     return this.streamSid;
+  }
+
+  private resolveOutboundChunk(audioChunk: Buffer): Buffer {
+    if (this.config.shouldHoldInboundAudio?.() !== true) {
+      return audioChunk;
+    }
+    if (this.config.createHeldInboundAudio == null) {
+      return audioChunk;
+    }
+    return this.config.createHeldInboundAudio(audioChunk.length);
   }
 } 

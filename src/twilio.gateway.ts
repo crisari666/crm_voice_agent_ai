@@ -19,6 +19,13 @@ import {
   type ScheduleAppointmentParams,
 } from './config/function-map';
 import { extractLeadVoiceGreeting } from './lead-voice/extract-lead-voice-greeting.util';
+import {
+  createMulawSilenceChunk,
+  LEAD_VOICE_AGENT_SPEAKING_FALLBACK_MS,
+  shouldClearTwilioOnUserStartedSpeaking,
+  shouldReplaceLeadVoiceInboundWithSilence,
+  shouldSuppressLeadVoiceBargeIn,
+} from './lead-voice/lead-voice-barge-in.util';
 import { VoiceAgentCrmBackTranscriptService } from './voice-agent-crm-back-transcript.service';
 import { RecruitingCallContextStore } from './call-service/recruiting-call-context.store';
 import { LeadVoiceCustomersClientService } from './lead-voice/lead-voice-customers-client.service';
@@ -497,12 +504,15 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         transcriptSentToCrm: boolean;
         voicemailDetected: boolean;
         streamMetadataPromise: Promise<void>;
+        agentSpeaking?: boolean;
+        agentSpeakingTimeout?: ReturnType<typeof setTimeout>;
       } = {
         pendingAssistantAudioTexts: [],
         transcriptSegments: [],
         transcriptSentToCrm: false,
         voicemailDetected: false,
         streamMetadataPromise,
+        agentSpeaking: false,
       };
 
       // Per-connection function map:
@@ -588,6 +598,12 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
 
       const audioProcessor = new TwilioAudioProcessor({
         bufferSize: 20 * 160,
+        shouldHoldInboundAudio: () =>
+          shouldReplaceLeadVoiceInboundWithSilence({
+            leadVoice: callContext.leadVoice,
+            agentSpeaking: callContext.agentSpeaking,
+          }),
+        createHeldInboundAudio: createMulawSilenceChunk,
       });
 
       deepgramConnection.on('open', () => {
@@ -809,6 +825,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
           const currentStreamSid = audioProcessor.getStreamSid();
           if (!currentStreamSid) return;
 
+          this.markLeadVoiceAgentSpeaking(callContext);
           ws.send(
             JSON.stringify({
               event: 'media',
@@ -823,6 +840,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
 
       deepgramConnection.on('close', () => {
         console.log('🚪 Conexión con Deepgram cerrada.');
+        this.clearLeadVoiceAgentSpeaking(callContext);
         void (async () => {
           // If Deepgram ends the conversation without us already hanging up,
           // still complete the CRM event and close the Twilio media stream.
@@ -947,6 +965,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
           'Reason:',
           reason.toString(),
         );
+        this.clearLeadVoiceAgentSpeaking(callContext);
         void this.emitVoiceConnectionClosedToCrm(callContext.flowId);
         deepgramConnection.close();
       });
@@ -988,6 +1007,9 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
       transcriptSentToCrm: boolean;
       voicemailDetected: boolean;
       streamMetadataPromise?: Promise<void>;
+      leadVoice?: boolean;
+      agentSpeaking?: boolean;
+      agentSpeakingTimeout?: ReturnType<typeof setTimeout>;
     },
     functionMap: ReturnType<typeof createFunctionMap>,
   ): Promise<void> {
@@ -1006,6 +1028,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         ) {
           callContext.voicemailDetected = true;
           callContext.isHangingUp = true;
+          this.clearLeadVoiceAgentSpeaking(callContext);
           console.log(
             '📴 Voicemail detected from conversation text. Closing call to save credits.',
           );
@@ -1031,7 +1054,10 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
 
     if (message.type === 'UserStartedSpeaking') {
       console.log({ callContext, streamSid });
-      if (streamSid) {
+      if (
+        streamSid &&
+        shouldClearTwilioOnUserStartedSpeaking(callContext.leadVoice)
+      ) {
         twilioWs.send(JSON.stringify({ event: 'clear', streamSid }));
       }
     }
@@ -1052,6 +1078,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
           setTimeout(() => {
             if (callContext.isHangingUp) return;
             callContext.isHangingUp = true;
+            this.clearLeadVoiceAgentSpeaking(callContext);
             console.log('📴 Farewell hangup fallback timer fired.');
             try {
               if (twilioWs.readyState === WebSocket.OPEN) twilioWs.close();
@@ -1065,6 +1092,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
     }
 
     if (message.type === 'AgentAudioDone') {
+      this.clearLeadVoiceAgentSpeaking(callContext);
       // Always consume the FIFO: otherwise texts spoken before the hangup flag was set
       // pile up and the farewell is never the head of the queue (call never hangs up).
       const queue = callContext.pendingAssistantAudioTexts;
@@ -1093,6 +1121,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         }
 
         callContext.isHangingUp = true;
+        this.clearLeadVoiceAgentSpeaking(callContext);
         callContext.shouldHangupAfterAgentAudioDone = false;
         callContext.hangupSkipGoodbyeCheck = false;
         callContext.hangupAwaitingPostToolSpeech = false;
@@ -1314,6 +1343,37 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         }),
       };
       deepgramConnection.send(JSON.stringify(errorResult));
+    }
+  }
+
+  /** Holds caller audio while a lead-voice agent utterance is playing. */
+  private markLeadVoiceAgentSpeaking(callContext: {
+    leadVoice?: boolean;
+    agentSpeaking?: boolean;
+    agentSpeakingTimeout?: ReturnType<typeof setTimeout>;
+  }): void {
+    if (!shouldSuppressLeadVoiceBargeIn(callContext.leadVoice)) {
+      return;
+    }
+    callContext.agentSpeaking = true;
+    if (callContext.agentSpeakingTimeout != null) {
+      clearTimeout(callContext.agentSpeakingTimeout);
+    }
+    callContext.agentSpeakingTimeout = setTimeout(() => {
+      callContext.agentSpeaking = false;
+      callContext.agentSpeakingTimeout = undefined;
+    }, LEAD_VOICE_AGENT_SPEAKING_FALLBACK_MS);
+  }
+
+  /** Resumes listening after the agent finishes, hangs up, or the socket closes. */
+  private clearLeadVoiceAgentSpeaking(callContext: {
+    agentSpeaking?: boolean;
+    agentSpeakingTimeout?: ReturnType<typeof setTimeout>;
+  }): void {
+    callContext.agentSpeaking = false;
+    if (callContext.agentSpeakingTimeout != null) {
+      clearTimeout(callContext.agentSpeakingTimeout);
+      callContext.agentSpeakingTimeout = undefined;
     }
   }
 }
