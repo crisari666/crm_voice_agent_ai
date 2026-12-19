@@ -26,6 +26,14 @@ import {
   shouldReplaceLeadVoiceInboundWithSilence,
   shouldSuppressLeadVoiceBargeIn,
 } from './lead-voice/lead-voice-barge-in.util';
+import {
+  buildLeadVoiceFarewellMarkMessage,
+  buildLeadVoiceHoldInjectMessage,
+  isLeadVoiceFarewellHangupReady,
+  isLeadVoiceFarewellMark,
+  isLeadVoiceFarewellText,
+  LEAD_VOICE_FAREWELL_MARK_TIMEOUT_MS,
+} from './lead-voice/lead-voice-hangup.util';
 import { VoiceAgentCrmBackTranscriptService } from './voice-agent-crm-back-transcript.service';
 import { RecruitingCallContextStore } from './call-service/recruiting-call-context.store';
 import { LeadVoiceCustomersClientService } from './lead-voice/lead-voice-customers-client.service';
@@ -99,8 +107,8 @@ const LEAD_VOICE_TOOL_INSTRUCTIONS = `## Instrucciones obligatorias de herramien
 - Al despedirte: Que tengas buen día / buena tarde / Buenas noches según la hora.
 - "Mañana en la mañana" = period morning + dayPreference tomorrow. Nunca uses "mañana" solo para la franja.
 - Nunca menciones cupos, listas ni "horarios disponibles". No leas viñetas. Nunca digas "a. m." ni "p. m.".
-- Si el lead pide la información por WhatsApp, no puede hablar ahora o no logra seguir la llamada: acepta, di que le enviarás la información por WhatsApp y llama a continueOnWhatsapp. Nunca digas que WhatsApp no es posible.
-- Tras continueOnWhatsapp: di el mensaje de la herramienta en UNA sola frase y cuelga.
+- Si el lead pide la información por WhatsApp, no puede hablar ahora o no logra seguir la llamada: acepta y llama a continueOnWhatsapp. Mientras se envía, el sistema dirá "Dame un momento mientras te la envío inmediatamente." No te despidas antes de que la herramienta confirme el envío. Nunca digas que WhatsApp no es posible.
+- Tras continueOnWhatsapp exitoso: di el mensaje de la herramienta en UNA sola frase (información ya enviada + despedida) y espera a que termine de hablarse.
 - Si la transcripción es confusa, pide que repita. declineInterest SOLO con rechazo explícito.
 - Nunca menciones las herramientas al lead.`;
 
@@ -422,6 +430,17 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
     callContext.transcriptSentToCrm = true;
   }
 
+  /** Lead-voice hangup waits for a real farewell; recruiting keeps the broader heuristic. */
+  private isHangupFarewellText(
+    text: string | undefined,
+    leadVoice?: boolean,
+  ): boolean {
+    if (leadVoice === true) {
+      return isLeadVoiceFarewellText(text);
+    }
+    return this.isGoodbyeText(text);
+  }
+
   private isGoodbyeText(text: string | undefined): boolean {
     const t = (text ?? '').toLowerCase();
     // Heuristic: detect common Spanish farewell / closing fragments (incl. recruiting → WhatsApp).
@@ -506,6 +525,8 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         streamMetadataPromise: Promise<void>;
         agentSpeaking?: boolean;
         agentSpeakingTimeout?: ReturnType<typeof setTimeout>;
+        pendingFarewellMark?: boolean;
+        farewellMarkTimeout?: ReturnType<typeof setTimeout>;
       } = {
         pendingAssistantAudioTexts: [],
         transcriptSegments: [],
@@ -755,7 +776,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
               {
                 name: 'continueOnWhatsapp',
                 description:
-                  'Cuando el lead pide la información por WhatsApp, no puede hablar ahora o no logra seguir la llamada. Si success, di el mensaje en UNA sola frase y cuelga. Nunca digas que WhatsApp no es posible.',
+                  'Cuando el lead pide la información por WhatsApp, no puede hablar ahora o no logra seguir la llamada. El sistema pide un momento mientras envía. Si success, di el mensaje en UNA sola frase con la despedida. Nunca digas que WhatsApp no es posible.',
                 parameters: { type: 'object', properties: {}, required: [] },
               },
             ];
@@ -852,6 +873,9 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
             callContext.pendingCallCompleted = null;
           }
 
+          if (callContext.pendingFarewellMark === true) {
+            return;
+          }
           try {
             if (ws.readyState === WebSocket.OPEN) {
               ws.close();
@@ -874,6 +898,8 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
           const raw = message.toString();
           const twilioMsg = JSON.parse(raw) as {
             event?: string;
+            name?: string;
+            mark?: { name?: string };
             start?: {
               streamSid?: string;
               callSid?: string;
@@ -951,6 +977,15 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
             settleStreamMetadata = undefined;
           }
 
+          if (isLeadVoiceFarewellMark(twilioMsg) && callContext.pendingFarewellMark === true) {
+            this.completeLeadVoiceFarewellHangup(
+              ws,
+              deepgramConnection,
+              callContext,
+              false,
+            );
+          }
+
           const messageObj = { type: 'utf8', utf8Data: raw };
           audioProcessor.processMessage(messageObj, deepgramConnection);
         } catch (error) {
@@ -966,6 +1001,10 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
           reason.toString(),
         );
         this.clearLeadVoiceAgentSpeaking(callContext);
+        if (callContext.farewellMarkTimeout != null) {
+          clearTimeout(callContext.farewellMarkTimeout);
+          callContext.farewellMarkTimeout = undefined;
+        }
         void this.emitVoiceConnectionClosedToCrm(callContext.flowId);
         deepgramConnection.close();
       });
@@ -1003,11 +1042,13 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
       /** True after confirm/decline until farewell AgentAudioDone finishes. */
       hangupAwaitingPostToolSpeech?: boolean;
       isHangingUp?: boolean;
+      pendingFarewellMark?: boolean;
+      farewellMarkTimeout?: ReturnType<typeof setTimeout>;
+      leadVoice?: boolean;
       transcriptSegments: Array<{ role: string; content: string }>;
       transcriptSentToCrm: boolean;
       voicemailDetected: boolean;
       streamMetadataPromise?: Promise<void>;
-      leadVoice?: boolean;
       agentSpeaking?: boolean;
       agentSpeakingTimeout?: ReturnType<typeof setTimeout>;
     },
@@ -1072,14 +1113,25 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         callContext.pendingAssistantAudioTexts.push(content);
         if (
           callContext.hangupAwaitingPostToolSpeech === true &&
-          this.isGoodbyeText(content)
+          this.isHangupFarewellText(content, callContext.leadVoice)
         ) {
           // Safety net: if AgentAudioDone never matches the farewell, still end the call.
           setTimeout(() => {
-            if (callContext.isHangingUp) return;
+            if (callContext.isHangingUp || callContext.pendingFarewellMark === true) {
+              return;
+            }
+            console.log('📴 Farewell hangup fallback timer fired.');
+            if (callContext.leadVoice === true) {
+              this.armLeadVoiceFarewellHangup(
+                twilioWs,
+                deepgramConnection,
+                streamSid,
+                callContext,
+              );
+              return;
+            }
             callContext.isHangingUp = true;
             this.clearLeadVoiceAgentSpeaking(callContext);
-            console.log('📴 Farewell hangup fallback timer fired.');
             try {
               if (twilioWs.readyState === WebSocket.OPEN) twilioWs.close();
               deepgramConnection.close();
@@ -1105,7 +1157,7 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         !callContext.isHangingUp
       ) {
         if (callContext.hangupAwaitingPostToolSpeech === true) {
-          if (!this.isGoodbyeText(finishedText)) {
+          if (!this.isHangupFarewellText(finishedText, callContext.leadVoice)) {
             // Wait until the farewell utterance's audio finishes (not an earlier split turn).
             return;
           }
@@ -1114,14 +1166,12 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
         const canHangup =
           callContext.hangupSkipGoodbyeCheck === true ||
           !finishedText ||
-          this.isGoodbyeText(finishedText);
+          this.isHangupFarewellText(finishedText, callContext.leadVoice);
         if (!canHangup) {
           // Wait for Deepgram to finish and/or ensure the farewell is spoken.
           return;
         }
 
-        callContext.isHangingUp = true;
-        this.clearLeadVoiceAgentSpeaking(callContext);
         callContext.shouldHangupAfterAgentAudioDone = false;
         callContext.hangupSkipGoodbyeCheck = false;
         callContext.hangupAwaitingPostToolSpeech = false;
@@ -1129,30 +1179,18 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
           queue.length = 0;
         }
 
-        // if (callContext.pendingCallCompleted) {
-        //   await this.emitCallTranscriptIfNeeded(callContext);
-        //   await this.emitCallCompletedSuccessfullyToCrm(callContext.pendingCallCompleted);
-        //   callContext.pendingCallCompleted = null;
-        // }
-
-        // At this point the agent finished speaking its final goodbye.
-        // Close the Twilio media stream to ensure the actual call hangs up.
-        try {
-          if (twilioWs.readyState === WebSocket.OPEN) {
-            twilioWs.close();
-          }
-        } catch (error) {
-          console.error(
-            '❌ Error closing Twilio WS after AgentAudioDone:',
-            error,
+        if (callContext.leadVoice === true) {
+          this.markLeadVoiceAgentSpeaking(callContext);
+          this.armLeadVoiceFarewellHangup(
+            twilioWs,
+            deepgramConnection,
+            streamSid,
+            callContext,
           );
+          return;
         }
 
-        try {
-          deepgramConnection.close();
-        } catch {
-          // ignore
-        }
+        this.closeLeadVoiceCallSockets(twilioWs, deepgramConnection, callContext);
       }
     }
 
@@ -1178,6 +1216,9 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
       shouldHangupAfterAgentAudioDone?: boolean;
       hangupSkipGoodbyeCheck?: boolean;
       hangupAwaitingPostToolSpeech?: boolean;
+      leadVoice?: boolean;
+      agentSpeaking?: boolean;
+      agentSpeakingTimeout?: ReturnType<typeof setTimeout>;
       transcriptSegments: Array<{ role: string; content: string }>;
       transcriptSentToCrm: boolean;
       streamMetadataPromise?: Promise<void>;
@@ -1194,6 +1235,10 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
           funcId,
           arguments_,
         });
+        if (funcName === 'continueOnWhatsapp' && callContext.leadVoice === true) {
+          this.injectLeadVoiceWhatsappHold(deepgramConnection);
+          this.markLeadVoiceAgentSpeaking(callContext);
+        }
         if (funcName === 'scheduleAppointment' || funcName === 'disabledUser') {
           // After the agent executes these tools, end the call once farewell audio finishes.
           callContext.shouldHangupAfterAgentAudioDone = true;
@@ -1374,6 +1419,102 @@ export class TwilioGateway implements OnGatewayInit, OnGatewayConnection {
     if (callContext.agentSpeakingTimeout != null) {
       clearTimeout(callContext.agentSpeakingTimeout);
       callContext.agentSpeakingTimeout = undefined;
+    }
+  }
+
+  /** Speaks the hold line while the WhatsApp welcome is being sent. */
+  private injectLeadVoiceWhatsappHold(deepgramConnection: WebSocket): void {
+    if (deepgramConnection.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    deepgramConnection.send(JSON.stringify(buildLeadVoiceHoldInjectMessage()));
+  }
+
+  /** Waits for Twilio to finish playing the farewell before closing the call. */
+  private armLeadVoiceFarewellHangup(
+    twilioWs: WebSocket,
+    deepgramConnection: WebSocket,
+    streamSid: string | null,
+    callContext: {
+      pendingFarewellMark?: boolean;
+      farewellMarkTimeout?: ReturnType<typeof setTimeout>;
+      isHangingUp?: boolean;
+      agentSpeaking?: boolean;
+      agentSpeakingTimeout?: ReturnType<typeof setTimeout>;
+    },
+  ): void {
+    if (streamSid == null || twilioWs.readyState !== WebSocket.OPEN) {
+      this.closeLeadVoiceCallSockets(twilioWs, deepgramConnection, callContext);
+      return;
+    }
+    callContext.pendingFarewellMark = true;
+    twilioWs.send(JSON.stringify(buildLeadVoiceFarewellMarkMessage(streamSid)));
+    if (callContext.farewellMarkTimeout != null) {
+      clearTimeout(callContext.farewellMarkTimeout);
+    }
+    callContext.farewellMarkTimeout = setTimeout(() => {
+      this.completeLeadVoiceFarewellHangup(
+        twilioWs,
+        deepgramConnection,
+        callContext,
+        true,
+      );
+    }, LEAD_VOICE_FAREWELL_MARK_TIMEOUT_MS);
+  }
+
+  /** Completes hangup after the farewell mark echo or the playback timeout. */
+  private completeLeadVoiceFarewellHangup(
+    twilioWs: WebSocket,
+    deepgramConnection: WebSocket,
+    callContext: {
+      pendingFarewellMark?: boolean;
+      farewellMarkTimeout?: ReturnType<typeof setTimeout>;
+      isHangingUp?: boolean;
+      agentSpeaking?: boolean;
+      agentSpeakingTimeout?: ReturnType<typeof setTimeout>;
+    },
+    timedOut: boolean,
+  ): void {
+    if (
+      !isLeadVoiceFarewellHangupReady({
+        pendingFarewellMark: callContext.pendingFarewellMark === true,
+        markReceived: timedOut === false,
+        timedOut,
+      })
+    ) {
+      return;
+    }
+    callContext.pendingFarewellMark = false;
+    if (callContext.farewellMarkTimeout != null) {
+      clearTimeout(callContext.farewellMarkTimeout);
+      callContext.farewellMarkTimeout = undefined;
+    }
+    this.closeLeadVoiceCallSockets(twilioWs, deepgramConnection, callContext);
+  }
+
+  /** Closes the media sockets after the goodbye has finished. */
+  private closeLeadVoiceCallSockets(
+    twilioWs: WebSocket,
+    deepgramConnection: WebSocket,
+    callContext: {
+      isHangingUp?: boolean;
+      agentSpeaking?: boolean;
+      agentSpeakingTimeout?: ReturnType<typeof setTimeout>;
+    },
+  ): void {
+    callContext.isHangingUp = true;
+    this.clearLeadVoiceAgentSpeaking(callContext);
+    try {
+      if (twilioWs.readyState === WebSocket.OPEN) {
+        twilioWs.close();
+      }
+    } catch (error) {
+      console.error('❌ Error closing Twilio WS after farewell playback:', error);
+    }
+    try {
+      deepgramConnection.close();
+    } catch {
+      // ignore
     }
   }
 }

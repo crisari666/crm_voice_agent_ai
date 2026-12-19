@@ -45,6 +45,8 @@ const LEAD_VOICE_SET_PAYMENT_PATTERN =
 const LEAD_VOICE_CONTINUE_WHATSAPP_PATTERN =
   'customers.lead_voice.continue_whatsapp.v1';
 const RPC_TIMEOUT_MS = 15_000;
+/** Live WhatsApp request waits for the welcome template send. */
+const CONTINUE_WHATSAPP_RPC_TIMEOUT_MS = 25_000;
 
 /**
  * RabbitMQ RPC client for customers-ms lead-voice tools (sync during the live call).
@@ -198,14 +200,14 @@ export class LeadVoiceCustomersClientService {
             LEAD_VOICE_CONTINUE_WHATSAPP_PATTERN,
             input,
           )
-          .pipe(timeout(RPC_TIMEOUT_MS)),
+          .pipe(timeout(CONTINUE_WHATSAPP_RPC_TIMEOUT_MS)),
       );
       return {
         success: body?.success === true,
         message:
           body?.message ??
           (body?.success
-            ? 'Perfecto, te envío la información del proyecto por WhatsApp.'
+            ? 'Listo, ya te envié la información del proyecto por WhatsApp.'
             : 'No se pudo continuar por WhatsApp ahora.'),
       };
     } catch (err: unknown) {
